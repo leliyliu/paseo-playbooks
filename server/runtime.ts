@@ -61,7 +61,7 @@ function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./sidekick-archive";
 import { DEFAULT_SIDEKICK_SUBAGENT, SIDEKICK_LABEL, SIDEKICK_PROJECT_LABEL, sidekickGateSweep, sidekickCompactCommand, sidekickCompactedNote, sidekickLimits, sidekickKickoff, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, SidekickRegistry, sidekickPrompt, sidekickTitle } from "./sidekick";
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
-import { blockedOnGate, MANAGER_WATCH_CHECK_MS, nudgeDue, STUCK_AFTER_NUDGES } from "./manager-watch";
+import { blockedOnGate, MANAGER_WATCH_CHECK_MS, nudgeDue, SCAN_STALE_MS, STUCK_AFTER_NUDGES } from "./manager-watch";
 import type { WardenPrConfig } from "../shared/types";
 import { listOpenPrs, prCandidates, reposOfRun, rulesetChecks, rulesetKey, WardenPrStore, type OpenPr } from "./warden-prs";
 import { diffFindings, gateOpenCandidates, heldCandidates, loopCandidates, managerBlockedCandidates, managerUnblock, type ManagerUnblock, slowCandidates, stalledCandidates, stalledInfo, staleDefinitionCandidate, WARDEN_CHECK_MS, WARDEN_MAX_RUNS_PER_PASS, wardenPrSummary, wardenSummary, type Act, type Candidate, type WardenIo } from "./warden";
@@ -585,6 +585,8 @@ export class Runtime {
   readonly bus: EventBus;
   private readonly producer: OversightProducer;
   private eventsScanning = false;
+  /** When the running scan started, in the time base `watchEvents` was called with (see `SCAN_STALE_MS`). */
+  private eventsScanningSince = 0;
   private eventsTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -1158,8 +1160,15 @@ export class Runtime {
 
   /** One pass: producers emit what changed, then the bus delivers what has waited out its debounce. */
   async watchEvents(now = Date.now()): Promise<void> {
-    if (this.eventsScanning) return;
+    if (this.eventsScanning) {
+      // One daemon call of the running scan never returned: keeping `eventsScanning` would stop the scan for good
+      // (new events, reminders, the manager watchdog). A scan that is far past its interval is abandoned here; its
+      // stuck call keeps its own promise and nothing waits for it.
+      if (now - this.eventsScanningSince < SCAN_STALE_MS) return;
+      console.error(`[playbooks] the event scan has not finished in ${Math.round((now - this.eventsScanningSince) / 1000)}s: starting a new one, a daemon call of the old one never returned`);
+    }
     this.eventsScanning = true;
+    this.eventsScanningSince = now;
     try {
       await this.deferralPass(now).catch((error) => console.error("[playbooks] deferral pass failed:", errorText(error)));
       await this.producer.scan(this.store.list(), now);
@@ -1176,6 +1185,8 @@ export class Runtime {
   }
 
   private managerWatchAt = 0;
+  /** When the watchdog first saw each busy-marked manager idle (memory only: see the stale-mark check). */
+  private readonly busyIdleSince = new Map<string, number>();
   private wardenAt = 0;
   /** When the warden last looked at each run (memory only: a restart looks again, and the persisted findings stop a storm). */
   private readonly wardenSeen = new Map<string, number>();
@@ -1442,6 +1453,21 @@ export class Runtime {
       }
       const manager = snapshots.get(managerId);
       if (!manager) continue; // gone: the lost-manager logic handles it
+      // A busy mark with no turn behind it is stale, and it stopped every wake-up and this watchdog for good: the mark is
+      // set before a send and cleared by the turn's end, which a `/compact` that produced no turn (a failed one, say), a
+      // failed send or a restart after the send never delivers. Idle on two scans is enough to tell: a real send's turn
+      // starts within one.
+      if (!this.busyManagers.has(managerId)) this.busyIdleSince.delete(managerId);
+      else if (manager.status === "running" || manager.status === "initializing" || manager.activeTurn) this.busyIdleSince.delete(managerId);
+      else {
+        const firstIdle = this.busyIdleSince.get(managerId);
+        if (firstIdle === undefined) this.busyIdleSince.set(managerId, now);
+        else if (now - firstIdle >= MANAGER_WATCH_CHECK_MS) {
+          this.busyManagers.delete(managerId);
+          this.busyIdleSince.delete(managerId);
+          console.log(`[playbooks] dropped the stale busy mark of ${managerId}: idle on two watchdog scans, so one of its sends never ended a turn`);
+        }
+      }
       const pending = manager.pendingPermissions ?? [];
       const question = this.store.get(runId)!.managerWatch.question;
       if (pending.length === 0) {
@@ -1464,7 +1490,13 @@ export class Runtime {
       }
       if (manager.status === "running" || manager.status === "initializing" || manager.activeTurn || this.busyManagers.has(managerId)) continue;
       const current = this.store.get(runId)!;
-      if (current.inbox.length > 0 || blockedOnGate(current)) continue;
+      if (blockedOnGate(current)) continue;
+      // A queued wake-up that was not sent when it was queued (a stale busy mark, a failed send, a restart) is sent here:
+      // without this it waited for good, and this watchdog skipped the run for the same reason (a non-empty inbox).
+      if (current.inbox.length > 0) {
+        await this.deliver(runId).catch((error: unknown) => console.error(`[playbooks] could not deliver the queued wake-ups of ${runId} from the manager watch:`, errorText(error)));
+        continue;
+      }
       const due = reportedOf(current)
         .map(({ stepId, attempt }) => {
           const w = current.managerWatch.steps[stepId];

@@ -126,6 +126,30 @@ describe("the manager watchdog", () => {
     expect(await events("step.waiting_manager_stuck")).toHaveLength(2);
   });
 
+  it("drops a busy mark that never ended a turn, and delivers the wake-up the mark kept waiting", async () => {
+    const { store, runtime, reportedAt, sent } = await setup();
+    // A send whose turn never ends: a `/compact` that produced no turn (a failed one), or a restart between the send and
+    // its turn end. The manager is idle, but stays marked busy, which used to stop every wake-up for good.
+    runtime.onTurnStarted("m");
+    await store.mutate("run_x", (run) => void run.inbox.push('[playbooks] run_x · step "release" (attempt 1) reported "failure": CI is red'));
+    await runtime.watchEvents(reportedAt + 4 * MIN);
+    expect(sent).toHaveLength(0); // idle once: not trusted yet
+    expect(store.get("run_x")!.inbox).toHaveLength(1);
+    await runtime.watchEvents(reportedAt + 4 * MIN + 31_000);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toMatch(/reported "failure": CI is red/);
+    expect(store.get("run_x")!.inbox).toHaveLength(0);
+  });
+
+  it("frees the event scan when a daemon call of the previous one never returned", async () => {
+    const { runtime, look, nudges } = await setup();
+    const scanner = runtime as unknown as { eventsScanning: boolean; eventsScanningSince: number };
+    scanner.eventsScanning = true; // a scan wedged on a call that never returns
+    scanner.eventsScanningSince = Date.now() - 10 * MIN;
+    await look(30);
+    expect(nudges()).toHaveLength(1);
+  });
+
   it("does not nudge while the manager is running a turn", async () => {
     const { nudges, look, manager } = await setup();
     manager.status = "running";
