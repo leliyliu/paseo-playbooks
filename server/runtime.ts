@@ -584,9 +584,7 @@ export class Runtime {
   /** The event bus (bus.ts) and its first producer, the runs (oversight-events.ts). */
   readonly bus: EventBus;
   private readonly producer: OversightProducer;
-  private eventsScanning = false;
-  /** When the running scan started, in the time base `watchEvents` was called with (see `SCAN_STALE_MS`). */
-  private eventsScanningSince = 0;
+  private eventScan: { startedAt: number } | null = null;
   private eventsTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -1160,27 +1158,33 @@ export class Runtime {
 
   /** One pass: producers emit what changed, then the bus delivers what has waited out its debounce. */
   async watchEvents(now = Date.now()): Promise<void> {
-    if (this.eventsScanning) {
-      // One daemon call of the running scan never returned: keeping `eventsScanning` would stop the scan for good
-      // (new events, reminders, the manager watchdog). A scan that is far past its interval is abandoned here; its
-      // stuck call keeps its own promise and nothing waits for it.
-      if (now - this.eventsScanningSince < SCAN_STALE_MS) return;
-      console.error(`[playbooks] the event scan has not finished in ${Math.round((now - this.eventsScanningSince) / 1000)}s: starting a new one, a daemon call of the old one never returned`);
+    if (this.eventScan) {
+      const elapsed = now - this.eventScan.startedAt;
+      if (elapsed < SCAN_STALE_MS) return;
+      console.error(`[playbooks] the event scan has not finished in ${Math.round(elapsed / 1000)}s: starting a new one`);
     }
-    this.eventsScanning = true;
-    this.eventsScanningSince = now;
+    const scan = { startedAt: now };
+    this.eventScan = scan;
+    const isCurrent = () => this.eventScan === scan;
     try {
       await this.deferralPass(now).catch((error) => console.error("[playbooks] deferral pass failed:", errorText(error)));
+      if (!isCurrent()) return;
       await this.producer.scan(this.store.list(), now);
+      if (!isCurrent()) return;
       await this.bus.flush(now);
-      await this.watchManagers(now).catch((error) => console.error("[playbooks] manager watch failed:", errorText(error)));
+      if (!isCurrent()) return;
+      await this.watchManagers(now, isCurrent).catch((error) => console.error("[playbooks] manager watch failed:", errorText(error)));
+      if (!isCurrent()) return;
       await this.wardenPass(now).catch((error) => console.error("[playbooks] warden pass failed:", errorText(error)));
+      if (!isCurrent()) return;
       await this.wardenPrPass(now).catch((error) => console.error("[playbooks] warden PR pass failed:", errorText(error)));
+      if (!isCurrent()) return;
       if (this.store.list().some((run) => run.gates.some((gate) => (gate.kind === "permission" || gate.kind === "manager_question") && gate.status === "pending"))) await this.sweepPermissions(false);
+      if (!isCurrent()) return;
       // Fan-out children end in other runs: the scan is what notices them (no tokens, no agent).
       if (this.store.list().some((run) => isActive(run) && Object.values(run.steps).some((state) => state.fanout && state.status === "running"))) await this.tick();
     } finally {
-      this.eventsScanning = false;
+      if (isCurrent()) this.eventScan = null;
     }
   }
 
@@ -1420,7 +1424,7 @@ export class Runtime {
    *   `step.waiting_manager_stuck` (once per report).
    * The state (prompts sent, when) is in the run (`managerWatch`), so a restart neither forgets nor repeats it.
    */
-  private async watchManagers(now: number): Promise<void> {
+  private async watchManagers(now: number, isCurrent: () => boolean): Promise<void> {
     if (now - this.managerWatchAt < MANAGER_WATCH_CHECK_MS) return;
     const runs = this.store.list().filter((run) => isActive(run) && !run.archivedAt && !isPaused(run) && !isPipeline(run) && !isManagerless(run) && run.managerAgentId);
     if (runs.length === 0) return;
@@ -1428,6 +1432,7 @@ export class Runtime {
     const iso = new Date(now).toISOString();
     const snapshots = new Map<string, { status: string; activeTurn: unknown; pendingPermissions?: Array<PermissionRequestLike & { kind: string }> } | null>();
     for (const listed of runs) {
+      if (!isCurrent()) return;
       const runId = listed.id;
       const managerId = listed.managerAgentId;
       const policy = listed.playbook.managerNudge;
@@ -1449,8 +1454,10 @@ export class Runtime {
       if (!policy.enabled || this.retiredManagers.has(managerId) || listed.managerQuotaBlockedId === managerId) continue;
       if (!snapshots.has(managerId)) {
         const current = await this.api().agents.ref(managerId).refresh().catch(() => null);
+        if (!isCurrent()) return;
         snapshots.set(managerId, current && !current.agent.archivedAt ? (current.agent as never) : null);
       }
+      if (!isCurrent()) return;
       const manager = snapshots.get(managerId);
       if (!manager) continue; // gone: the lost-manager logic handles it
       // A busy mark with no turn behind it is stale, and it stopped every wake-up and this watchdog for good: the mark is

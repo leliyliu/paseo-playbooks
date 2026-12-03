@@ -1,7 +1,7 @@
 import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_MANAGER_NUDGE, GateSchema, type Gate } from "../shared/types";
 import { newRun, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
@@ -141,12 +141,32 @@ describe("the manager watchdog", () => {
     expect(store.get("run_x")!.inbox).toHaveLength(0);
   });
 
-  it("frees the event scan when a daemon call of the previous one never returned", async () => {
-    const { runtime, look, nudges } = await setup();
-    const scanner = runtime as unknown as { eventsScanning: boolean; eventsScanningSince: number };
-    scanner.eventsScanning = true; // a scan wedged on a call that never returns
-    scanner.eventsScanningSince = Date.now() - 10 * MIN;
-    await look(30);
+  it("abandons a stale scan and keeps its replacement locked when the old scan returns", async () => {
+    const { runtime, reportedAt, nudges } = await setup();
+    let finishOld!: () => void;
+    let finishReplacement!: () => void;
+    const oldCall = new Promise<void>((resolve) => { finishOld = resolve; });
+    const replacementCall = new Promise<void>((resolve) => { finishReplacement = resolve; });
+    const scanner = runtime as unknown as { deferralPass: (now: number) => Promise<void> };
+    const deferral = vi.spyOn(scanner, "deferralPass")
+      .mockReturnValueOnce(oldCall)
+      .mockReturnValueOnce(replacementCall);
+    const start = reportedAt + 3 * MIN;
+    const oldScan = runtime.watchEvents(start);
+    const replacement = runtime.watchEvents(start + 5 * MIN);
+    try {
+      expect(deferral).toHaveBeenCalledTimes(2);
+      finishOld();
+      await oldScan;
+      expect(nudges()).toHaveLength(0);
+      await runtime.watchEvents(start + 5 * MIN + 1);
+      expect(deferral).toHaveBeenCalledTimes(2);
+    } finally {
+      finishOld();
+      finishReplacement();
+      await Promise.all([oldScan, replacement]);
+      deferral.mockRestore();
+    }
     expect(nudges()).toHaveLength(1);
   });
 
