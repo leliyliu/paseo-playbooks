@@ -175,6 +175,7 @@ describe("the manager watchdog", () => {
     await look(9);
     const run = store.get("run_x")!;
     expect(run.managerAgentId).toBe("m2");
+    expect(run.managerWatch.sessionReloadAt).toBeNull();
     expect(run.history.at(-1)).toMatchObject({ type: "manager_replaced", detail: expect.stringContaining("complete_step") });
     expect(created).toHaveLength(1);
     expect(created[0]!.texts[0]).toMatch(/You are now the Playbook Manager of run run_x/);

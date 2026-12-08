@@ -1656,8 +1656,8 @@ export class Runtime {
     const page = await handle.timeline.refetch({ direction: "tail", limit: 30 }).catch(() => null);
     if (!page) return null;
     const entries = page.entries as unknown as Array<{ timestamp?: string; item?: Record<string, unknown> }>;
-    const threshold = after === null ? -Infinity : Date.parse(after);
-    const eligible = after === null ? entries : entries.filter((entry) => Date.parse(entry.timestamp ?? "") > threshold);
+    const threshold = after === null ? null : Date.parse(after);
+    const eligible = threshold === null ? entries : entries.filter((entry) => Date.parse(entry.timestamp ?? "") > threshold);
     return missingManagerTool(eligible, MANAGER_TOOL_NAMES);
   }
 
@@ -1705,10 +1705,8 @@ export class Runtime {
     });
     if (!replacement) return false;
     const replaced = await this.store.mutate(runId, (current) => {
-      if (current.managerAgentId !== managerId) return false;
+      if (current.managerAgentId !== managerId || !isActive(current) || isPaused(current)) return false;
       engine.replaceManager(current, replacement.id, `its session could not call the plugin's tool ${tool}`, nowIso());
-      // The new manager gets its own single reload before it is replaced in turn.
-      current.managerWatch.sessionReloadAt = null;
       return true;
     });
     if (!replaced) {
@@ -6155,8 +6153,11 @@ export class Runtime {
       if (move) {
         engine.moveRun(current, move, nowIso());
       }
-      if (replacement) current.managerAgentId = replacement.id;
-      if (takeOver) current.managerAgentId = takeOver.id;
+      const newManager = takeOver ?? replacement;
+      if (newManager && newManager.id !== current.managerAgentId) {
+        current.managerAgentId = newManager.id;
+        current.managerWatch.sessionReloadAt = null;
+      }
       return fx;
     });
     // A restarted run under a burn rate limit is held at once (visible as held, in the queue by priority), not when its first step tries to start.

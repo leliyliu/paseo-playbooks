@@ -1971,6 +1971,7 @@ export function markResumed(run: Run, stepId: string, now: string): void {
 export function replaceManager(run: Run, managerAgentId: string, reason: string, now: string): void {
   const previous = run.managerAgentId;
   run.managerAgentId = managerAgentId;
+  run.managerWatch.sessionReloadAt = null;
   log(run, now, "manager_replaced", null, `${previous} → ${managerAgentId}: ${reason}`);
 }
 

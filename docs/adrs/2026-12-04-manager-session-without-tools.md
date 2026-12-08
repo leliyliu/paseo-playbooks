@@ -18,7 +18,7 @@ run `paseo agent reload` — which gave the session `complete_step` again. Until
   `MANAGER_TOOL_NAMES` and says the tool is not enabled or not found (`missingManagerTool` in
   `server/manager-watch.ts`). An ordinary tool failure (`command not found`, a timeout) is not evidence.
 - Before the watchdog prompts an idle manager it looks for that evidence (one timeline page). With it, it
-  reloads the manager's session once per run (`agents.ref(id).reload()`, which restarts the provider process and
+  reloads the manager's session once for the current manager of the run (`agents.ref(id).reload()`, which restarts the provider process and
   re-reads the tool catalog), records `manager_session_reloaded` in the run history and
   `managerWatch.sessionReloadAt` in the run state, then sends the prompt as usual. A reload keeps the
   conversation and is not an attempt or a retry.
