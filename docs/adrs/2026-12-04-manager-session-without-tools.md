@@ -22,7 +22,7 @@ run `paseo agent reload` — which gave the session `complete_step` again. Until
   re-reads the tool catalog), records `manager_session_reloaded` in the run history and
   `managerWatch.sessionReloadAt` in the run state, then sends the prompt as usual. A reload keeps the
   conversation and is not an attempt or a retry.
-- When the evidence is still there after that reload, the run is handed to a new manager from the playbook's
+- When the timeline records a new missing-tool failure after the reload completed, the run is handed to a new manager from the playbook's
   `manager:` tier: `manager_replaced` in the history, the takeover prompt plus the steps waiting for
   `complete_step`. The old manager is neither prompted again nor archived (Paseo archives an agent's children
   with it). At most one replacement per manager.

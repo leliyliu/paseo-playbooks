@@ -77,14 +77,14 @@ export const ManagerWatchSchema = z.object({
   steps: z.record(z.string(), z.object({ reportedAt: z.string(), count: z.number().int().min(0), lastAt: z.string().nullable(), stuckEmitted: z.boolean() })).default({}),
   /** While the manager has a question or permission request open: since when, and whether `manager.question_pending` was emitted. */
   question: z.object({ since: z.string(), emitted: z.boolean() }).nullable().default(null),
-  /** When the plugin reloaded the manager's session because its timeline showed the plugin's tools unreachable (once per run). */
+  /** When the manager's successful session reload completed. Only newer tool failures can trigger a handoff. */
   sessionReloadAt: z.string().nullable().default(null),
 });
 export type ManagerWatch = z.infer<typeof ManagerWatchSchema>;
 
 /**
  * The warden (`warden`; ADR 2026-11-18-warden): one periodic, deterministic pass over the active runs. OFF unless
- * `enabled: true`: with no block it does nothing at all (no timer, scan, event, notice or Sidekick message).
+ * `enabled: true`: with no block it does nothing at all (no timer, scan, event, notice or ProjectPlaybooksManager message).
  */
 export const WARDEN_ACTIONS = ["report", "refresh_scripts", "none"] as const;
 export const WardenActionSchema = z.enum(WARDEN_ACTIONS);
@@ -369,6 +369,8 @@ export const StepSchema = z.object({
       maxActive: z.number().int().positive(),
       /** Cancel the still-active child runs when the parent run is canceled or fails, or the step is reset. */
       cancelChildren: z.boolean(),
+      /** Create background workspaces for items and refill runs. */
+      background: z.boolean().optional(),
       /** Work pool: the fan-out stays open and a refill pass adds items as children finish (ADR 2026-11-13-open-fanout-pool). Unset = a batch. */
       pool: z
         .object({
@@ -981,7 +983,7 @@ export const RunStepSchema = z.object({
 export type RunStep = z.infer<typeof RunStepSchema>;
 
 /**
- * What a deferred gate waits for. `manual`: nothing is tracked, a human or the Sidekick brings it back (an optional `remindAt` only
+ * What a deferred gate waits for. `manual`: nothing is tracked, a human or the ProjectPlaybooksManager brings it back (an optional `remindAt` only
  * reminds). `date`: back at `at`. `run_ended`: back when another run `runId` is completed, failed or canceled.
  * `gate_decided`: back when gate `gateId` of run `runId` is decided. Only these are tracked by the plugin, from run state, never from chat.
  */
@@ -1004,7 +1006,7 @@ export const GateDeferralSchema = z.object({
   deferredBy: z.string(),
   /** Set when it came back to review; null while deferred. */
   returnedAt: z.string().nullable().default(null),
-  /** "human" (brought back by hand), "agent" (the Sidekick), or what tracked it: "date", "reminder", "run_ended", "gate_decided". */
+  /** "human" (brought back by hand), "agent" (the ProjectPlaybooksManager), or what tracked it: "date", "reminder", "run_ended", "gate_decided". */
   returnedBy: z.string().nullable().default(null),
   returnNote: z.string().nullable().default(null),
 });

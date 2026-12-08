@@ -4,9 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_MANAGER_NUDGE, GateSchema, type Gate } from "../shared/types";
 import { newRun, startAttempt } from "./engine";
-import { loadPlaybooks } from "./loader";
+import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH, loadPlaybooks } from "./loader";
 import { missingManagerTool, nudgeInterval } from "./manager-watch";
-import { DEFAULT_SIDEKICK_WATCH } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
 
@@ -33,7 +32,7 @@ function fakePaseo() {
   const sent: Array<{ agentId: string; text: string }> = [];
   const reloads: string[] = [];
   const created: Array<{ id: string; title: string | null; texts: string[] }> = [];
-  const manager = { status: "idle", pending: [] as Array<{ id: string; name: string; kind: string }>, timeline: [] as Array<{ item: Record<string, unknown> }> };
+  const manager = { status: "idle", pending: [] as Array<{ id: string; name: string; kind: string }>, timeline: [] as Array<{ item: Record<string, unknown>; timestamp?: string }> };
   const send = async (agentId: string, text: string) => {
     sent.push({ agentId, text });
     created.find((agent) => agent.id === agentId)?.texts.push(text);
@@ -140,7 +139,8 @@ describe("the manager watchdog", () => {
   });
 
   /** A failed tool call, as a provider's timeline records one when the session's catalog lacks the tool. */
-  const toolFailure = (tool: string) => ({
+  const toolFailure = (tool: string, timestamp = new Date(Date.now() - MIN).toISOString()) => ({
+    timestamp,
     item: {
       type: "tool_call",
       name: "call_mcp_tool",
@@ -158,11 +158,11 @@ describe("the manager watchdog", () => {
     expect(store.get("run_x")!.managerWatch.sessionReloadAt).not.toBeNull();
     expect(store.get("run_x")!.history.at(-1)).toMatchObject({ type: "manager_session_reloaded", detail: expect.stringContaining("complete_step") });
     expect(nudges()).toHaveLength(1); // the reload repairs the session; the report still needs its prompt
-    // The reload gave the session its tools: nothing left to repair, the nudges carry on.
-    manager.timeline = [];
+    // Reload keeps the conversation. The old failure alone cannot justify a replacement.
     await look(9);
     expect(reloads).toEqual(["m"]);
     expect(nudges()).toHaveLength(2);
+    expect(store.get("run_x")!.managerAgentId).toBe("m");
   });
 
   it("hands the run to a new manager when the reload did not give the session the tools", async () => {
@@ -170,6 +170,8 @@ describe("the manager watchdog", () => {
     manager.timeline = [toolFailure("complete_step")];
     await look(3);
     expect(reloads).toEqual(["m"]);
+    const reloadAt = store.get("run_x")!.managerWatch.sessionReloadAt!;
+    manager.timeline.push(toolFailure("complete_step", new Date(Date.parse(reloadAt) + 1).toISOString()));
     await look(9);
     const run = store.get("run_x")!;
     expect(run.managerAgentId).toBe("m2");
@@ -371,8 +373,8 @@ describe("the manager watchdog", () => {
     expect(by("typo").errors.length).toBeGreaterThan(0);
   });
 
-  it("is in the Sidekick's default subscription", () => {
-    expect(DEFAULT_SIDEKICK_WATCH).toEqual(expect.arrayContaining(["step.waiting_manager_stuck", "manager.question_pending"]));
+  it("is in the ProjectPlaybooksManager's default subscription", () => {
+    expect(DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH).toEqual(expect.arrayContaining(["step.waiting_manager_stuck", "manager.question_pending"]));
   });
 });
 
@@ -388,6 +390,7 @@ describe("missingManagerTool", () => {
   it("ignores a call that worked, a failure about something else, and a tool of another server", () => {
     expect(missingManagerTool([call({ status: "completed", error: null })], ["get_run"])).toBeNull();
     expect(missingManagerTool([call({ status: "failed", error: "get_run failed: the run is paused" })], ["get_run"])).toBeNull();
+    expect(missingManagerTool([call({ status: "failed", detail: { command: "MCP Tool get_run", output: "run not found" } })], ["get_run"])).toBeNull();
     expect(missingManagerTool([call({ status: "failed", error: "not found: linear_list_issues" })], ["get_run"])).toBeNull();
     expect(missingManagerTool([], ["get_run"])).toBeNull();
   });

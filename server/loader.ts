@@ -35,7 +35,7 @@ import { gateReleaseMsOf, noteDeprecatedKey, quotaLimitsLayerOf, readProjectDefa
 import { dayNumbers, parseClock, validTimezone, type ClosedHours } from "./closed-hours";
 import { bareId, DEFAULT_REPO, GLOBAL_REPO, qualified } from "../shared/repos";
 import { pluginDataDir } from "./data-dir";
-import { MAX_SUBAGENT_ARCHIVE_AFTER_MS } from "./sidekick-archive";
+import { MAX_SUBAGENT_ARCHIVE_AFTER_MS } from "./project_manager-archive";
 import { branchNameProblem } from "./branch-name";
 import { workspaceTitleRefs } from "../shared/workspace-name";
 import { coerceValue, parseDuration, replaceRefs, singleRef, templateRefs, typeCompatible } from "../shared/vars";
@@ -288,6 +288,8 @@ const RawFanoutStepSchema = z
     max_active: z.number().int().positive().max(50).default(1),
     /** Cancel the active child runs when the parent run is canceled or fails, or the step is reset. Default true. */
     cancel_children: z.boolean().default(true),
+    /** Create background workspaces for this fan-out and its descendants. */
+    background: z.boolean().optional(),
     /** Work pool: the fan-out stays open and refills as children finish. Default: a batch (the join waits for every child, then the step ends). */
     pool: z
       .object({
@@ -395,6 +397,7 @@ const RawStepSchema = z.object({
     handoff: kindBlock(RawHandoffStepSchema).optional(),
     branch: RawBranchStepSchema.optional(),
     fanout: RawFanoutStepSchema.optional(),
+    background: z.unknown().refine((value) => value === undefined, "step background belongs under fanout.background").optional(),
     /** A singleton's stage: which waiting jobs a batch takes. */
     queue: z
       .object({
@@ -774,7 +777,7 @@ const RawWardenSchema = z
           .optional(),
         /** The repositories to scan with `gh pr list --repo`: `names` (`owner/repo`) and/or `from_runs` (the repos the project's runs have PR URLs of). Unset: the project root's repository. */
         repos: z.object({ names: z.array(z.string()).optional(), from_runs: z.boolean().optional() }).strict().optional(),
-        /** A run of one of these playbooks (ids) that failed or has a failed step within `within` (default 24h): proposed to the Sidekick with the step and the error. */
+        /** A run of one of these playbooks (ids) that failed or has a failed step within `within` (default 24h): proposed to the ProjectPlaybooksManager with the step and the error. */
         failed_run: z.object({ playbooks: z.array(z.string()).min(1), within: z.string().optional() }).strict().optional(),
         /** An open PR that no run owns. */
         unowned: z.object({}).strict().optional(),
@@ -1003,7 +1006,7 @@ const RawDefaultsSchema = z.object({
     /** Who may answer a gate for the human. */
     gates: z
       .object({
-        /** `allow` (default): an agent outside the runs (the Sidekick, a coordinator) may answer a human gate with `resume_gate`, with the human's own answer. `deny`: only the human, in the panel. */
+        /** `allow` (default): an agent outside the runs (the ProjectPlaybooksManager, a coordinator) may answer a human gate with `resume_gate`, with the human's own answer. `deny`: only the human, in the panel. */
         on_behalf: z.enum(["allow", "deny"]).optional(),
       })
       .strict()
@@ -1319,8 +1322,8 @@ export interface LoadResult {
   roots: string[];
   exists: boolean;
   entries: PlaybookEntry[];
-  /** The project's Sidekick (`sidekick/` beside the playbooks), or `configured: false` when there is none. */
-  sidekick: SidekickLoad;
+  /** The project's ProjectPlaybooksManager (`project_manager/` beside the playbooks), or `configured: false` when there is none. */
+  project_manager: ProjectPlaybooksManagerLoad;
   /** The profiles found in `profiles/`, active or not. */
   profiles: ProfileInfo[];
   /** Whether the `default` repository was loaded (the project can turn it off). */
@@ -1331,57 +1334,61 @@ export interface LoadResult {
 
 export type { ProfileInfo };
 
-/** The `sidekick/sidekick.yaml` block: all optional. `watch` lists the event types the Sidekick is told about. */
-const RawSidekickSchema = z
+/** The `project_manager/project_manager.yaml` block: all optional. `watch` lists the event types the ProjectPlaybooksManager is told about. */
+const ProjectManagerBlock = z
   .object({
-    sidekick: z
+    /** A tier of the profile's `defaults/main.yaml` (its fallback chain included); provider/model/mode/thinking here override a single-entry tier. */
+    tier: z.string().min(1).optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+    mode: z.string().optional(),
+    thinking: z.string().optional(),
+    /** Event types (or globs such as `gate.*`) it is subscribed to, for this project's runs. */
+    watch: z.array(z.string().min(1)).min(1).optional(),
+    /** Provider and model of the subagents the ProjectPlaybooksManager creates (default: claude / claude-sonnet-5-5). */
+    subagents: z
       .object({
-        /** A tier of the profile's `defaults/main.yaml` (its fallback chain included); provider/model/mode/thinking here override a single-entry tier. */
+        /** A tier of the profile's `defaults/main.yaml`; the subagents start on its first available target and move down its chain. */
         tier: z.string().min(1).optional(),
-        provider: z.string().optional(),
-        model: z.string().optional(),
-        mode: z.string().optional(),
-        thinking: z.string().optional(),
-        /** Event types (or globs such as `gate.*`) it is subscribed to, for this project's runs. */
-        watch: z.array(z.string().min(1)).min(1).optional(),
-        /** Provider and model of the subagents the Sidekick creates (default: claude / claude-sonnet-5-5). */
-        subagents: z
-          .object({
-            /** A tier of the profile's `defaults/main.yaml`; the subagents start on its first available target and move down its chain. */
-            tier: z.string().min(1).optional(),
-            provider: z.string().min(1).optional(),
-            model: z.string().min(1).optional(),
-            mode: z.unknown().optional(),
-            /** Archive the hidden workspace of a subagent (and the subagent) once it finished and the Sidekick was told (default true). */
-            archive_workspace: z.boolean().optional(),
-            /** Grace period before that archive, such as 10m (default 10m, at most 24h): the Sidekick can still read the report. */
-            archive_after: z.string().optional(),
-          })
-          .strict()
-          .optional(),
-        /** `compact_above_tokens` (default 300000; `restart_above_tokens` is its older name) compacts the agent; `hard_limit_tokens` (default 1.5x that) replaces it by a new one when compaction fails or leaves it above. */
-        session: z.object({ restart_above_tokens: z.number().int().positive().optional(), compact_above_tokens: z.number().int().positive().optional(), hard_limit_tokens: z.number().int().positive().optional() }).strict().optional(),
-        /** Rules for the runs the Sidekick starts. Enforced by its prompt only. */
-        runs: z
-          .object({
-            /** At most this many runs of the project active at once (default: unlimited). */
-            max_concurrent: z.number().int().positive().optional(),
-            /** Ask the human before launching more than one run in a batch (default false). */
-            confirm_bulk: z.boolean().optional(),
-          })
-          .strict()
-          .optional(),
+        provider: z.string().min(1).optional(),
+        model: z.string().min(1).optional(),
+        mode: z.unknown().optional(),
+        /** Archive the hidden workspace of a subagent (and the subagent) once it finished and the ProjectPlaybooksManager was told (default true). */
+        archive_workspace: z.boolean().optional(),
+        /** Grace period before that archive, such as 10m (default 10m, at most 24h): the ProjectPlaybooksManager can still read the report. */
+        archive_after: z.string().optional(),
+      })
+      .strict()
+      .optional(),
+    /** `compact_above_tokens` (default 300000; `restart_above_tokens` is its older name) compacts the agent; `hard_limit_tokens` (default 1.5x that) replaces it by a new one when compaction fails or leaves it above. */
+    session: z.object({ restart_above_tokens: z.number().int().positive().optional(), compact_above_tokens: z.number().int().positive().optional(), hard_limit_tokens: z.number().int().positive().optional() }).strict().optional(),
+    /** Rules for the runs the ProjectPlaybooksManager starts. Enforced by its prompt only. */
+    runs: z
+      .object({
+        /** At most this many runs of the project active at once (default: unlimited). */
+        max_concurrent: z.number().int().positive().optional(),
+        /** Ask the human before launching more than one run in a batch (default false). */
+        confirm_bulk: z.boolean().optional(),
       })
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .optional();
 
-/** Event types a Sidekick watches when `sidekick.watch` is not set. */
-export const DEFAULT_SIDEKICK_WATCH = ["gate.escalated", "gate.returned", "run.failed", "run.manager_lost", "step.waiting_manager_stuck", "manager.question_pending", "run.held", "run.released"];
+const RawProjectPlaybooksManagerSchema = z
+  .object({ project_playbooks_manager: ProjectManagerBlock, project_manager: ProjectManagerBlock })
+  .strict()
+  .refine(({ project_playbooks_manager, project_manager }) => !project_playbooks_manager || !project_manager, {
+    message: "use only project_playbooks_manager or its legacy alias project_manager",
+    path: ["project_playbooks_manager"],
+  });
 
-/** What the Sidekick's start needs from the defaults of the repository that holds it: the failover settings of `providers`. */
-export interface SidekickProviders {
+/** Event types a ProjectPlaybooksManager watches when `project_manager.watch` is not set. */
+export const DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH = ["gate.escalated", "gate.returned", "run.failed", "run.manager_lost", "step.waiting_manager_stuck", "manager.question_pending", "run.held", "run.released"];
+
+/** What the ProjectPlaybooksManager's start needs from the defaults of the repository that holds it: the failover settings of `providers`. */
+export interface ProjectPlaybooksManagerProviders {
   /** `providers.fallback`: `provider/model` targets after the tier's own chain. */
   fallback: string[];
   exhaustedForMs: number;
@@ -1389,7 +1396,7 @@ export interface SidekickProviders {
   usageThreshold: number;
 }
 
-export interface SidekickConfig {
+export interface ProjectPlaybooksManagerConfig {
   provider?: string;
   model?: string;
   mode?: string;
@@ -1398,21 +1405,21 @@ export interface SidekickConfig {
   tier?: string;
   /** The targets tried, in order, after provider/model when that provider is out of tokens (the rest of a multi-entry tier). */
   fallback?: AgentTarget[];
-  /** Failover settings of the profile's defaults; set when the Sidekick is in a profile or uses a tier. */
-  providers?: SidekickProviders;
-  /** The profile's `agent_rules`, added to the Sidekick's prompt and passed on to its subagents; absent when there are none. */
+  /** Failover settings of the profile's defaults; set when the ProjectPlaybooksManager is in a profile or uses a tier. */
+  providers?: ProjectPlaybooksManagerProviders;
+  /** The profile's `agent_rules`, added to the ProjectPlaybooksManager's prompt and passed on to its subagents; absent when there are none. */
   agentRules?: string[];
   watch: string[];
-  /** Context size above which the Sidekick is restarted with a hand-off; default 300000. */
+  /** Context size above which the ProjectPlaybooksManager is restarted with a hand-off; default 300000. */
   restartAboveTokens?: number;
   compactAboveTokens?: number;
   hardLimitTokens?: number;
-  subagents?: SidekickSubagents;
-  /** `sidekick.runs`: rules for the runs it starts; unset means unlimited and no confirmation. */
+  subagents?: ProjectPlaybooksManagerSubagents;
+  /** `project_manager.runs`: rules for the runs it starts; unset means unlimited and no confirmation. */
   runs?: { maxConcurrent?: number; confirmBulk?: boolean };
 }
 
-export interface SidekickSubagents {
+export interface ProjectPlaybooksManagerSubagents {
   provider?: string;
   model?: string;
   mode?: string;
@@ -1424,103 +1431,104 @@ export interface SidekickSubagents {
   archiveAfterMs?: number;
 }
 
-export interface SidekickLoad {
-  /** A `sidekick/` folder exists in a profile of the project or in a playbooks folder. Without it the project has no Sidekick. */
+export interface ProjectPlaybooksManagerLoad {
+  /** A `project_manager/` folder exists in a profile of the project or in a playbooks folder. Without it the project has no ProjectPlaybooksManager. */
   configured: boolean;
-  /** Folder of the Sidekick, relative to the workspace (`.paseo/plugins/playbooks/sidekick`, or `.../profiles/<id>/sidekick`). */
+  /** Folder of the ProjectPlaybooksManager, relative to the workspace (`.paseo/plugins/playbooks/project_manager`, or `.../profiles/<id>/project_manager`). */
   dir: string | null;
-  /** The profile whose `sidekick/` was read (its defaults apply); null for the playbooks folder itself. */
+  /** The profile whose `project_manager/` was read (its defaults apply); null for the playbooks folder itself. */
   profile: string | null;
-  config: SidekickConfig | null;
-  /** `sidekick/instructions.md`, trimmed; null when there is none. */
+  config: ProjectPlaybooksManagerConfig | null;
+  /** `project_manager/instructions.md`, trimmed; null when there is none. */
   instructions: string | null;
   errors: string[];
-  /** Values ignored (not errors): the Sidekick still starts. */
+  /** Values ignored (not errors): the ProjectPlaybooksManager still starts. */
   warnings: string[];
 }
 
-const NO_SIDEKICK: SidekickLoad = { configured: false, dir: null, profile: null, config: null, instructions: null, errors: [], warnings: [] };
+const NO_PROJECT_PLAYBOOKS_MANAGER: ProjectPlaybooksManagerLoad = { configured: false, dir: null, profile: null, config: null, instructions: null, errors: [], warnings: [] };
 
 /** A Paseo agent mode id (`default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions`, a provider's own). */
 const MODE_ID = /^[A-Za-z][A-Za-z0-9_:.-]*$/;
 
-export interface SidekickLoadOptions {
-  /** The project whose active profiles (user config) are searched for a `sidekick/`. */
+export interface ProjectPlaybooksManagerLoadOptions {
+  /** The project whose active profiles (user config) are searched for a `project_manager/`. */
   projectId?: string;
   /** Profiles to search instead of the project's setting. */
   activeProfiles?: string[];
 }
 
 /**
- * The Sidekick of a project: `sidekick/sidekick.yaml` and `sidekick/instructions.md`. Looked for in the project's ACTIVE
- * profiles first (`profiles/<id>/sidekick/`, ids sorted alphabetically: the first wins, the others are named in a warning), then in the
- * first playbooks folder that has a `sidekick/` directory (the legacy location, read as before). The profile that holds
+ * The ProjectPlaybooksManager of a project: `project_manager/project_manager.yaml` and `project_manager/instructions.md`. Looked for in the project's ACTIVE
+ * profiles first (`profiles/<id>/project_manager/`, ids sorted alphabetically: the first wins, the others are named in a warning), then in the
+ * first playbooks folder that has a `project_manager/` directory (the legacy location, read as before). The profile that holds
  * it supplies its tiers, `agent_rules` and `providers`. A directory, so it never takes the id of a playbook.
  */
-export function loadSidekick(workspaceDir: string, options: SidekickLoadOptions = {}): Promise<SidekickLoad> {
-  return withReadScope(() => loadSidekickIn(workspaceDir, options));
+export function loadProjectPlaybooksManager(workspaceDir: string, options: ProjectPlaybooksManagerLoadOptions = {}): Promise<ProjectPlaybooksManagerLoad> {
+  return withReadScope(() => loadProjectPlaybooksManagerIn(workspaceDir, options));
 }
 
 /**
- * `loadSidekick` for a screen (the Sidekick listing): the result of the last few seconds is reused (see display-cache.ts).
- * What starts or restarts a Sidekick reads with `loadSidekick`.
+ * `loadProjectPlaybooksManager` for a screen (the ProjectPlaybooksManager listing): the result of the last few seconds is reused (see display-cache.ts).
+ * What starts or restarts a ProjectPlaybooksManager reads with `loadProjectPlaybooksManager`.
  */
-export function loadSidekickForDisplay(workspaceDir: string, options: SidekickLoadOptions = {}): Promise<SidekickLoad> {
-  return displayCached(displayKey("sidekick", workspaceDir, options.projectId, options.activeProfiles), () => loadSidekick(workspaceDir, options));
+export function loadProjectPlaybooksManagerForDisplay(workspaceDir: string, options: ProjectPlaybooksManagerLoadOptions = {}): Promise<ProjectPlaybooksManagerLoad> {
+  return displayCached(displayKey("project_manager", workspaceDir, options.projectId, options.activeProfiles), () => loadProjectPlaybooksManager(workspaceDir, options));
 }
 
-async function loadSidekickIn(workspaceDir: string, options: SidekickLoadOptions): Promise<SidekickLoad> {
+async function loadProjectPlaybooksManagerIn(workspaceDir: string, options: ProjectPlaybooksManagerLoadOptions): Promise<ProjectPlaybooksManagerLoad> {
   const profilesRel = `${PLAYBOOKS_DIRS[0]}/${PROFILES_DIR}`;
   const [requested, scan, legacyFound] = await Promise.all([
     options.activeProfiles ?? (options.projectId ? readProjectProfiles(options.projectId) : []),
     scanProfiles(workspaceDir),
-    Promise.all(PLAYBOOKS_DIRS.map(async (relDir) => ((await listFolder(path.join(workspaceDir, relDir, "sidekick"))) !== null ? relDir : null))),
+    Promise.all(PLAYBOOKS_DIRS.map(async (relDir) => ((await listFolder(path.join(workspaceDir, relDir, "project_manager"))) !== null ? relDir : null))),
   ]);
-  const withSidekick = await mapLimit(scan.found.filter(({ name }) => requested.includes(name)), async ({ name, root }) => ((await listFolder(path.join(root, "sidekick"))) !== null ? name : null));
-  const inProfiles = withSidekick.filter((name) => name !== null);
+  const withProjectPlaybooksManager = await mapLimit(scan.found.filter(({ name }) => requested.includes(name)), async ({ name, root }) => ((await listFolder(path.join(root, "project_manager"))) !== null ? name : null));
+  const inProfiles = withProjectPlaybooksManager.filter((name) => name !== null);
   const legacy = legacyFound.filter((relDir) => relDir !== null);
   const notes: string[] = [];
   if (inProfiles.length > 0) {
     const [first, ...others] = inProfiles;
-    if (others.length > 0) notes.push(`${profilesRel}/${first}/sidekick is the project's Sidekick: the active profiles ${others.map((name) => `\`${name}\``).join(", ")} also have a sidekick/ folder, which is ignored (turn those profiles off, or remove the folder)`);
-    if (legacy.length > 0) notes.push(`${legacy[0]}/sidekick is ignored: the active profile \`${first}\` has its own sidekick/ folder`);
-    return readSidekickDir(`${profilesRel}/${first}`, path.join(workspaceDir, profilesRel, first!), first!, notes);
+    if (others.length > 0) notes.push(`${profilesRel}/${first}/project_manager is the project's ProjectPlaybooksManager: the active profiles ${others.map((name) => `\`${name}\``).join(", ")} also have a project_manager/ folder, which is ignored (turn those profiles off, or remove the folder)`);
+    if (legacy.length > 0) notes.push(`${legacy[0]}/project_manager is ignored: the active profile \`${first}\` has its own project_manager/ folder`);
+    return readProjectPlaybooksManagerDir(`${profilesRel}/${first}`, path.join(workspaceDir, profilesRel, first!), first!, notes);
   }
-  if (legacy.length > 0) return readSidekickDir(legacy[0]!, path.join(workspaceDir, legacy[0]!), null, notes);
-  return NO_SIDEKICK;
+  if (legacy.length > 0) return readProjectPlaybooksManagerDir(legacy[0]!, path.join(workspaceDir, legacy[0]!), null, notes);
+  return NO_PROJECT_PLAYBOOKS_MANAGER;
 }
 
-/** Reads `<repoRel>/sidekick/` of one repository (a profile, or a playbooks folder); `profile` is the profile id or null. */
-async function readSidekickDir(repoRel: string, repoRoot: string, profile: string | null, notes: string[]): Promise<SidekickLoad> {
+/** Reads `<repoRel>/project_manager/` of one repository (a profile, or a playbooks folder); `profile` is the profile id or null. */
+async function readProjectPlaybooksManagerDir(repoRel: string, repoRoot: string, profile: string | null, notes: string[]): Promise<ProjectPlaybooksManagerLoad> {
   const relDir = repoRel;
-  const dir = path.join(repoRoot, "sidekick");
+  const dir = path.join(repoRoot, "project_manager");
   {
-    const rel = `${relDir}/sidekick`;
+    const rel = `${relDir}/project_manager`;
     const errors: string[] = [];
     const warnings: string[] = [...notes];
-    let config: SidekickConfig = { watch: DEFAULT_SIDEKICK_WATCH };
-    const [rawSidekick, instructionsText] = await Promise.all([readYamlIfPresent(path.join(dir, "sidekick.yaml"), `${rel}/sidekick.yaml`), readText(path.join(dir, "instructions.md"))]);
-    if (rawSidekick !== null) {
-      const raw = rawSidekick;
+    let config: ProjectPlaybooksManagerConfig = { watch: DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH };
+    const [rawProjectPlaybooksManager, instructionsText] = await Promise.all([readYamlIfPresent(path.join(dir, "project_manager.yaml"), `${rel}/project_manager.yaml`), readText(path.join(dir, "instructions.md"))]);
+    if (rawProjectPlaybooksManager !== null) {
+      const raw = rawProjectPlaybooksManager;
       if ("error" in raw) errors.push(raw.error);
       else {
-        const parsed = RawSidekickSchema.safeParse(raw.value);
-        if (!parsed.success) errors.push(...formatZodError(`${rel}/sidekick.yaml`, parsed.error));
+        const parsed = RawProjectPlaybooksManagerSchema.safeParse(raw.value);
+        if (!parsed.success) errors.push(...formatZodError(`${rel}/project_manager.yaml`, parsed.error));
         else {
-          const { watch, session, runs, subagents: rawSubagents, tier: ownTier, ...settings } = parsed.data.sidekick ?? {};
+          const key = parsed.data.project_manager ? "project_manager" : "project_playbooks_manager";
+          const { watch, session, runs, subagents: rawSubagents, tier: ownTier, ...settings } = parsed.data[key] ?? {};
           const usesTier = ownTier !== undefined || rawSubagents?.tier !== undefined;
-          // The defaults of the repository that holds the Sidekick: a profile's always (rules, providers), the playbooks folder's only for its tiers.
+          // The defaults of the repository that holds the ProjectPlaybooksManager: a profile's always (rules, providers), the playbooks folder's only for its tiers.
           const loadedDefaults = profile !== null || usesTier ? await loadDefaults(repoRoot, relDir) : null;
           if (loadedDefaults && (profile !== null || usesTier)) errors.push(...loadedDefaults.errors);
           const tiers = loadedDefaults?.defaults.tiers ?? {};
-          const fail = (message: string) => errors.push(`${rel}/sidekick.yaml: ${message}`);
-          const own = resolveAgent({ ...(ownTier !== undefined ? { tier: ownTier } : {}), ...settings }, tiers, "sidekick", fail) ?? {};
+          const fail = (message: string) => errors.push(`${rel}/project_manager.yaml: ${message}`);
+          const own = resolveAgent({ ...(ownTier !== undefined ? { tier: ownTier } : {}), ...settings }, tiers, key, fail) ?? {};
           const { fallback: ownFallback, ...ownFields } = own;
-          let subagents: SidekickSubagents | undefined;
+          let subagents: ProjectPlaybooksManagerSubagents | undefined;
           if (rawSubagents) {
             const { mode, archive_workspace, archive_after, tier: subTier, provider: subProvider, model: subModel, ...restSub } = rawSubagents;
             void restSub;
-            const resolved = resolveAgent({ ...(subTier !== undefined ? { tier: subTier } : {}), ...(subProvider !== undefined ? { provider: subProvider } : {}), ...(subModel !== undefined ? { model: subModel } : {}), ...(typeof mode === "string" && MODE_ID.test(mode) ? { mode } : {}) }, tiers, "sidekick.subagents", fail) ?? {};
+            const resolved = resolveAgent({ ...(subTier !== undefined ? { tier: subTier } : {}), ...(subProvider !== undefined ? { provider: subProvider } : {}), ...(subModel !== undefined ? { model: subModel } : {}), ...(typeof mode === "string" && MODE_ID.test(mode) ? { mode } : {}) }, tiers, `${key}.subagents`, fail) ?? {};
             const { fallback: subFallback, mode: tierMode, ...subFields } = resolved;
             subagents = { ...subFields };
             if (subTier !== undefined) subagents.tier = subTier;
@@ -1529,12 +1537,12 @@ async function readSidekickDir(repoRel: string, repoRoot: string, profile: strin
             if (archive_workspace !== undefined) subagents.archiveWorkspace = archive_workspace;
             if (archive_after !== undefined) {
               const ms = parseDuration(archive_after);
-              if (ms === null || ms > MAX_SUBAGENT_ARCHIVE_AFTER_MS) errors.push(`${rel}/sidekick.yaml: sidekick.subagents.archive_after must be a duration such as 30s, 10m or 2h, at most 24h (got "${archive_after}")`);
+              if (ms === null || ms > MAX_SUBAGENT_ARCHIVE_AFTER_MS) errors.push(`${rel}/project_manager.yaml: ${key}.subagents.archive_after must be a duration such as 30s, 10m or 2h, at most 24h (got "${archive_after}")`);
               else subagents.archiveAfterMs = ms;
             }
             if (mode !== undefined) {
               if (typeof mode === "string" && MODE_ID.test(mode)) subagents.mode = mode;
-              else warnings.push(`${rel}/sidekick.yaml: sidekick.subagents.mode must be a mode id such as default, acceptEdits, plan, auto or bypassPermissions; ignored`);
+              else warnings.push(`${rel}/project_manager.yaml: ${key}.subagents.mode must be a mode id such as default, acceptEdits, plan, auto or bypassPermissions; ignored`);
             }
           }
           const providers = loadedDefaults?.defaults.providers;
@@ -1553,7 +1561,7 @@ async function readSidekickDir(repoRel: string, repoRoot: string, profile: strin
                 }
               : {}),
             ...(profile !== null && (loadedDefaults?.defaults.agentRules ?? []).length > 0 ? { agentRules: loadedDefaults!.defaults.agentRules! } : {}),
-            watch: watch ?? DEFAULT_SIDEKICK_WATCH,
+            watch: watch ?? DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH,
             ...(subagents && Object.keys(subagents).length > 0 ? { subagents: Object.fromEntries(Object.entries(subagents).filter(([, value]) => value !== undefined)) } : {}),
             ...(session?.restart_above_tokens ? { restartAboveTokens: session.restart_above_tokens } : {}),
             ...(session?.compact_above_tokens ? { compactAboveTokens: session.compact_above_tokens } : {}),
@@ -1565,7 +1573,7 @@ async function readSidekickDir(repoRel: string, repoRoot: string, profile: strin
         }
       }
     } else if (profile !== null) {
-      // No sidekick.yaml, but the profile's defaults still apply (rules, providers).
+      // No project_manager.yaml, but the profile's defaults still apply (rules, providers).
       const loadedDefaults = await loadDefaults(repoRoot, relDir);
       errors.push(...loadedDefaults.errors);
       const providers = loadedDefaults.defaults.providers;
@@ -1883,7 +1891,7 @@ async function loadPlaybooksIn(workspaceDir: string, options: LoadOptions): Prom
     const repos = new Set(group.map((entry) => entry.repo));
     if (repos.size > 1) diagnostics.push(`playbook id "${id}" exists in ${[...repos].map((repo) => `\`${repo}\``).join(" and ")}: refer to it as ${group.map((entry) => `\`${qualified(entry)}\``).join(" or ")} (a bare "${id}" is ambiguous)`);
   }
-  return { roots, exists: roots.length > 0 || profiles.length > 0, entries, sidekick: await loadSidekick(workspaceDir, { ...(options.projectId ? { projectId: options.projectId } : {}), ...(options.activeProfiles ? { activeProfiles: options.activeProfiles } : {}) }), profiles, defaultActive, diagnostics };
+  return { roots, exists: roots.length > 0 || profiles.length > 0, entries, project_manager: await loadProjectPlaybooksManager(workspaceDir, { ...(options.projectId ? { projectId: options.projectId } : {}), ...(options.activeProfiles ? { activeProfiles: options.activeProfiles } : {}) }), profiles, defaultActive, diagnostics };
 }
 
 /**
@@ -2384,6 +2392,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
           ...(fan.workspace_name !== undefined ? { workspaceName: fan.workspace_name } : {}),
           maxActive: fan.max_active,
           cancelChildren: fan.cancel_children,
+          ...(fan.background === true ? { background: true } : {}),
           ...(pool ? { pool } : {}),
         },
         ...((timeoutMs ?? (pool && timeoutTemplate === undefined ? POOL_DEFAULT_TIMEOUT_MS : undefined)) !== undefined ? { timeoutMs: timeoutMs ?? POOL_DEFAULT_TIMEOUT_MS } : {}),

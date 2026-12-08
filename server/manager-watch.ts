@@ -33,9 +33,6 @@ export function blockedOnGate(run: Run): Gate | null {
   return run.gates.find((gate) => gate.status === "pending" && (gateHolder(gate).by !== "manager" || gate.escalated !== null)) ?? null;
 }
 
-/** A failed tool call that ended because the tool is not in the session's catalog. */
-const UNAVAILABLE_TOOL = /not enabled|not found|unknown tool|no such tool|is not available|tool .* is (missing|unavailable)/i;
-
 /** The text a failed tool call left behind: its error, its output, and the command or tool it named. */
 function failedCallText(item: Record<string, unknown>): string {
   const detail = item.detail && typeof item.detail === "object" ? (item.detail as Record<string, unknown>) : {};
@@ -53,15 +50,17 @@ function failedCallText(item: Record<string, unknown>): string {
  * evidence, so a stale catalog is told apart from a manager that merely ended its turn.
  */
 export function missingManagerTool(entries: ReadonlyArray<{ item?: Record<string, unknown> }>, toolNames: readonly string[]): string | null {
-  // Longest first, so a name that contains a shorter one wins.
-  const names = [...toolNames].sort((a, b) => b.length - a.length);
+  const unavailable = toolNames.map((name) => {
+    const tool = `["'\x60]?(?:mcp_paseo_|mcp__paseo__|paseo\\.)?${name}(?![\\w.])["'\x60]?`;
+    const afterName = `tool ${tool}(?: is)? (?:not enabled|not found|not available|missing|unavailable)\\b`;
+    const beforeName = `(?:unknown tool|no such tool)[: ]+${tool}`;
+    return { name, match: new RegExp(`\\b(?:${afterName}|${beforeName})`, "i") };
+  });
   for (const { item } of [...entries].reverse()) {
     if (!item || item.type !== "tool_call" || item.status === "completed") continue;
     const text = failedCallText(item);
-    if (!text || !UNAVAILABLE_TOOL.test(text)) continue;
-    // `_` and `.` separate names too: providers expose them as mcp_paseo_complete_step or paseo.complete_step.
-    const tool = names.find((name) => new RegExp(`(^|[^A-Za-z0-9])${name}($|[^A-Za-z0-9])`).test(text));
-    if (tool) return tool;
+    const tool = unavailable.find(({ match }) => match.test(text));
+    if (tool) return tool.name;
   }
   return null;
 }
